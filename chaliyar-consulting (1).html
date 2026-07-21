@@ -1,0 +1,1501 @@
+<!DOCTYPE html>\n<html lang="en"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const cryptoObj = window.crypto;
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            realParent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            realParent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            realParent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures (htmlToImage undefined) and toPng errors
+            // so the parent always gets a response instead of hanging forever.
+            try {
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Chaliyar Consulting — Strategy &amp; Analytics for Malabar's Emerging Businesses</title>
+<meta name="description" content="Chaliyar Consulting is a Kozhikode-based strategy and analytics firm helping evolving and emerging businesses across Malabar grow with clarity.">
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,400;9..144,500;9..144,600;9..144,700&amp;family=Manrope:wght@400;500;600;700;800&amp;family=IBM+Plex+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+
+<style>
+/* ============================================================
+   CHALIYAR CONSULTING — DESIGN TOKENS
+   Signature concept: the Chaliyar river — the waterway that
+   historically carried gold-panners, timber and trade through
+   Malabar — rendered as a living contour line that runs the
+   length of the page, gathering tributaries at every section.
+   ============================================================ */
+:root{
+  --emerald-deep:#0b3d33;
+  --emerald:#0f5c46;
+  --emerald-bright:#2f9e6e;
+  --sand:#efe6d1;
+  --sand-light:#faf6ec;
+  --paper:#ffffff;
+  --ink:#16201b;
+  --ink-soft:#4b564f;
+  --gold:#b9852e;
+  --gold-soft:#e4c98a;
+  --line:rgba(22,32,27,0.12);
+
+  --font-display:'Fraunces', Georgia, serif;
+  --font-body:'Manrope', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono:'IBM Plex Mono', ui-monospace, monospace;
+
+  --max-w:1180px;
+  --radius:14px;
+}
+
+*,*::before,*::after{box-sizing:border-box;}
+html{scroll-behavior:smooth;}
+@media (prefers-reduced-motion: reduce){
+  html{scroll-behavior:auto;}
+  *{animation-duration:0.001ms !important; animation-iteration-count:1 !important; transition-duration:0.001ms !important;}
+}
+
+body{
+  margin:0;
+  font-family:var(--font-body);
+  color:var(--ink);
+  background:var(--sand-light);
+  line-height:1.55;
+  -webkit-font-smoothing:antialiased;
+  overflow-x:hidden;
+}
+
+img{max-width:100%; display:block;}
+a{color:inherit;}
+h1,h2,h3,h4{font-family:var(--font-display); margin:0; font-weight:600; letter-spacing:-0.01em;}
+p{margin:0;}
+.eyebrow{
+  font-family:var(--font-mono);
+  font-size:0.72rem;
+  letter-spacing:0.14em;
+  text-transform:uppercase;
+  color:var(--emerald);
+  display:flex;
+  align-items:center;
+  gap:0.6em;
+}
+.eyebrow::before{
+  content:"";
+  width:22px; height:1px;
+  background:var(--gold);
+  display:inline-block;
+}
+
+.wrap{max-width:var(--max-w); margin:0 auto; padding:0 28px;}
+
+/* Focus visibility */
+a:focus-visible, button:focus-visible, [contenteditable]:focus-visible{
+  outline:2px solid var(--gold);
+  outline-offset:3px;
+  border-radius:4px;
+}
+
+/* ---------- River spine (signature element) ---------- */
+#river-layer{
+  position:absolute;
+  top:0; left:0;
+  width:100%;
+  height:100%;
+  pointer-events:none;
+  z-index:0;
+}
+#river-svg{
+  position:absolute;
+  top:0; left:50%;
+  transform:translateX(-50%);
+  width:100%;
+  max-width:var(--max-w);
+  height:100%;
+}
+#river-path-bg{
+  fill:none;
+  stroke:var(--line);
+  stroke-width:2;
+}
+#river-path-fg{
+  fill:none;
+  stroke:var(--gold);
+  stroke-width:2;
+  stroke-linecap:round;
+  filter:drop-shadow(0 0 6px rgba(185,133,46,0.25));
+}
+.river-node{
+  fill:var(--sand-light);
+  stroke:var(--emerald);
+  stroke-width:2;
+  transition:fill 0.4s ease, stroke 0.4s ease;
+}
+.river-node.lit{
+  fill:var(--gold);
+  stroke:var(--gold);
+}
+
+/* ---------- Nav ---------- */
+header.site-nav{
+  position:sticky; top:0; z-index:50;
+  background:rgba(250,246,236,0.86);
+  backdrop-filter:blur(10px);
+  border-bottom:1px solid var(--line);
+}
+.nav-inner{
+  max-width:var(--max-w); margin:0 auto; padding:16px 28px;
+  display:flex; align-items:center; justify-content:space-between; gap:20px;
+}
+.brand{
+  display:flex; align-items:center; gap:10px;
+  font-family:var(--font-display); font-weight:600; font-size:1.18rem;
+  text-decoration:none; color:var(--emerald-deep);
+}
+.brand svg{width:30px; height:30px; flex:none;}
+nav.links{display:flex; gap:28px; align-items:center;}
+nav.links a{
+  font-size:0.92rem; text-decoration:none; color:var(--ink-soft);
+  font-weight:500;
+  position:relative;
+  padding:4px 0;
+}
+nav.links a::after{
+  content:""; position:absolute; left:0; bottom:0; height:1px; width:0;
+  background:var(--emerald); transition:width 0.25s ease;
+}
+nav.links a:hover::after{width:100%;}
+nav.links a:hover{color:var(--emerald-deep);}
+.nav-cta{
+  background:var(--emerald-deep); color:var(--sand-light) !important;
+  padding:9px 18px; border-radius:999px; font-weight:600; font-size:0.86rem;
+}
+.nav-cta:hover{background:var(--emerald);}
+.menu-toggle{display:none; background:none; border:none; cursor:pointer; padding:6px;}
+
+@media (max-width:860px){
+  nav.links{
+    position:fixed; inset:64px 0 0 0; background:var(--sand-light);
+    flex-direction:column; padding:32px 28px; gap:22px; align-items:flex-start;
+    transform:translateY(-8px); opacity:0; pointer-events:none;
+    transition:opacity 0.25s ease, transform 0.25s ease;
+  }
+  nav.links.open{opacity:1; transform:translateY(0); pointer-events:auto;}
+  nav.links a{font-size:1.1rem;}
+  .menu-toggle{display:block;}
+}
+
+/* ---------- Section scaffolding ---------- */
+section{position:relative; z-index:1; padding:96px 0;}
+section.tight{padding:64px 0;}
+.section-head{max-width:640px; margin-bottom:52px;}
+.section-head h2{font-size:clamp(1.9rem,3.4vw,2.6rem); margin-top:14px;}
+.section-head p{margin-top:16px; color:var(--ink-soft); font-size:1.05rem;}
+
+/* ---------- Hero ---------- */
+.hero{
+  padding:72px 0 110px;
+  position:relative;
+}
+.hero-grid{
+  display:grid;
+  grid-template-columns:1.15fr 0.85fr;
+  gap:56px;
+  align-items:center;
+}
+.hero h1{
+  font-size:clamp(2.5rem,5vw,4.1rem);
+  line-height:1.04;
+  color:var(--emerald-deep);
+}
+.hero h1 em{
+  font-style:normal;
+  color:var(--gold);
+  position:relative;
+}
+.hero .lede{
+  margin-top:26px; font-size:1.18rem; color:var(--ink-soft); max-width:52ch;
+}
+.hero-actions{display:flex; gap:16px; margin-top:38px; flex-wrap:wrap;}
+.btn{
+  display:inline-flex; align-items:center; gap:10px;
+  padding:14px 26px; border-radius:999px; font-weight:600; font-size:0.95rem;
+  text-decoration:none; cursor:pointer; border:1px solid transparent;
+  transition:transform 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+}
+.btn:hover{transform:translateY(-2px);}
+.btn-primary{background:var(--emerald-deep); color:var(--sand-light);}
+.btn-primary:hover{background:var(--emerald); box-shadow:0 10px 24px -8px rgba(11,61,51,0.45);}
+.btn-ghost{border-color:var(--line); color:var(--ink);}
+.btn-ghost:hover{border-color:var(--emerald); color:var(--emerald-deep);}
+
+.hero-stats{
+  display:flex; gap:34px; margin-top:56px; flex-wrap:wrap;
+}
+.stat-num{
+  font-family:var(--font-mono); font-size:1.9rem; color:var(--emerald-deep); font-weight:600;
+}
+.stat-label{font-size:0.82rem; color:var(--ink-soft); margin-top:4px; max-width:16ch;}
+
+.hero-art{
+  position:relative;
+  aspect-ratio:1/1.05;
+  border-radius:24px;
+  overflow:hidden;
+  background:
+    radial-gradient(circle at 30% 20%, rgba(47,158,110,0.35), transparent 55%),
+    linear-gradient(155deg, var(--emerald-deep), var(--emerald) 60%, #0a2b23);
+}
+.hero-art svg{position:absolute; inset:0; width:100%; height:100%;}
+.hero-art .tag{
+  position:absolute; left:22px; bottom:22px; right:22px;
+  background:rgba(250,246,236,0.94);
+  border-radius:12px; padding:16px 18px;
+  font-size:0.85rem; color:var(--ink);
+  display:flex; align-items:center; gap:12px;
+}
+.hero-art .tag strong{font-family:var(--font-display); font-size:1rem; display:block;}
+
+@media (max-width:900px){
+  .hero-grid{grid-template-columns:1fr;}
+  .hero-art{order:-1; aspect-ratio:16/10;}
+}
+
+/* ---------- Marquee strip ---------- */
+.strip{
+  border-top:1px solid var(--line); border-bottom:1px solid var(--line);
+  padding:22px 0; background:var(--sand);
+  overflow:hidden;
+}
+.strip-track{
+  display:flex; gap:56px; white-space:nowrap;
+  font-family:var(--font-mono); font-size:0.82rem; letter-spacing:0.08em;
+  text-transform:uppercase; color:var(--ink-soft);
+  animation:scroll-strip 32s linear infinite;
+  width:max-content;
+}
+@keyframes scroll-strip{
+  from{transform:translateX(0);}
+  to{transform:translateX(-50%);}
+}
+@media (prefers-reduced-motion: reduce){
+  .strip-track{animation:none;}
+}
+
+/* ---------- Story ---------- */
+.story{background:var(--paper); border-top:1px solid var(--line); border-bottom:1px solid var(--line);}
+.story-grid{display:grid; grid-template-columns:0.9fr 1.1fr; gap:64px; align-items:center;}
+.story-art{position:relative;}
+.story-art svg{width:100%; height:auto;}
+.story-copy p{color:var(--ink-soft); margin-bottom:18px; font-size:1.05rem;}
+.story-copy p:last-child{margin-bottom:0;}
+.pull{
+  font-family:var(--font-display); font-size:1.4rem; color:var(--emerald-deep);
+  border-left:3px solid var(--gold); padding-left:20px; margin:26px 0;
+}
+@media (max-width:900px){.story-grid{grid-template-columns:1fr;}}
+
+/* ---------- Services (confluence) ---------- */
+.confluence{
+  display:grid; grid-template-columns:1fr 1fr; gap:0;
+  border:1px solid var(--line); border-radius:20px; overflow:hidden;
+  background:var(--paper);
+}
+.confluence > div{padding:44px 40px;}
+.confluence .strategy-col{background:var(--emerald-deep); color:var(--sand-light);}
+.confluence .analytics-col{background:var(--paper); color:var(--ink);}
+.confluence h3{font-size:1.5rem; margin-bottom:6px;}
+.confluence .col-label{
+  font-family:var(--font-mono); font-size:0.72rem; letter-spacing:0.14em; text-transform:uppercase;
+  opacity:0.75; margin-bottom:10px; display:block;
+}
+.service-list{list-style:none; margin:28px 0 0; padding:0; display:flex; flex-direction:column; gap:22px;}
+.service-list li{display:flex; gap:16px; align-items:flex-start;}
+.service-list .ico{
+  width:38px; height:38px; flex:none; border-radius:10px;
+  display:flex; align-items:center; justify-content:center;
+}
+.strategy-col .ico{background:rgba(250,246,236,0.14);}
+.analytics-col .ico{background:var(--sand);}
+.service-list h4{font-size:1.02rem; margin-bottom:4px;}
+.service-list p{font-size:0.92rem; opacity:0.85;}
+.strategy-col .service-list p{opacity:0.75;}
+@media (max-width:820px){.confluence{grid-template-columns:1fr;}}
+
+/* ---------- Approach (real sequence — numbering justified) ---------- */
+.approach-list{display:flex; flex-direction:column;}
+.approach-item{
+  display:grid; grid-template-columns:64px 1fr; gap:28px;
+  padding:34px 0; border-top:1px solid var(--line);
+}
+.approach-item:last-child{border-bottom:1px solid var(--line);}
+.approach-num{
+  font-family:var(--font-mono); font-size:0.95rem; color:var(--gold); font-weight:600; padding-top:4px;
+}
+.approach-body h3{font-size:1.28rem; color:var(--emerald-deep);}
+.approach-body p{margin-top:10px; color:var(--ink-soft); max-width:62ch;}
+
+/* ---------- Sectors ---------- */
+.sector-grid{
+  display:grid; grid-template-columns:repeat(4,1fr); gap:18px;
+}
+.sector-card{
+  background:var(--paper); border:1px solid var(--line); border-radius:16px;
+  padding:26px 22px; transition:transform 0.25s ease, box-shadow 0.25s ease, border-color 0.25s ease;
+}
+.sector-card:hover{
+  transform:translateY(-4px);
+  box-shadow:0 18px 34px -18px rgba(11,61,51,0.35);
+  border-color:var(--emerald-bright);
+}
+.sector-card .ico{width:34px; height:34px; color:var(--emerald); margin-bottom:16px;}
+.sector-card h4{font-size:1rem; margin-bottom:6px;}
+.sector-card p{font-size:0.86rem; color:var(--ink-soft);}
+@media (max-width:960px){.sector-grid{grid-template-columns:repeat(2,1fr);}}
+@media (max-width:560px){.sector-grid{grid-template-columns:1fr;}}
+
+/* ---------- Impact / analytics chart ---------- */
+.impact{background:var(--emerald-deep); color:var(--sand-light);}
+.impact .section-head p{color:rgba(250,246,236,0.72);}
+.impact .eyebrow{color:var(--gold-soft);}
+.impact .eyebrow::before{background:var(--gold-soft);}
+.impact-grid{display:grid; grid-template-columns:1.1fr 0.9fr; gap:48px; align-items:center;}
+.chart-card{
+  background:rgba(250,246,236,0.06);
+  border:1px solid rgba(250,246,236,0.18);
+  border-radius:18px; padding:28px 26px;
+}
+.chart-card .chart-title{font-family:var(--font-mono); font-size:0.78rem; letter-spacing:0.08em; text-transform:uppercase; opacity:0.7; margin-bottom:18px;}
+.bars{display:flex; align-items:flex-end; gap:14px; height:180px;}
+.bar-col{flex:1; display:flex; flex-direction:column; align-items:center; gap:10px; height:100%; justify-content:flex-end;}
+.bar{
+  width:100%; border-radius:6px 6px 2px 2px;
+  background:linear-gradient(180deg, var(--gold-soft), var(--gold));
+  transition:height 1s cubic-bezier(.2,.8,.2,1);
+  height:0;
+}
+.bar-label{font-family:var(--font-mono); font-size:0.72rem; opacity:0.7;}
+.impact-stats{display:grid; grid-template-columns:1fr 1fr; gap:26px 30px;}
+.impact-stat .stat-num{color:var(--sand-light); font-size:2.3rem;}
+.impact-stat .stat-label{color:rgba(250,246,236,0.65);}
+@media (max-width:900px){.impact-grid{grid-template-columns:1fr;}}
+
+/* ---------- Testimonial ---------- */
+.testimonial{
+  background:var(--sand); border-radius:20px; padding:56px 60px;
+  display:grid; grid-template-columns:auto 1fr; gap:36px; align-items:center;
+}
+.testimonial .quote-mark{
+  font-family:var(--font-display); font-size:4.5rem; color:var(--gold); line-height:1; opacity:0.85;
+}
+.testimonial p.quote{font-family:var(--font-display); font-size:1.5rem; color:var(--emerald-deep); line-height:1.4;}
+.testimonial .who{margin-top:20px; font-family:var(--font-mono); font-size:0.82rem; color:var(--ink-soft); text-transform:uppercase; letter-spacing:0.06em;}
+@media (max-width:760px){.testimonial{grid-template-columns:1fr; padding:40px 28px; text-align:left;} .testimonial .quote-mark{display:none;}}
+
+/* ---------- Contact ---------- */
+.contact-grid{display:grid; grid-template-columns:1fr 1fr; gap:56px;}
+.contact-card{
+  background:var(--paper); border:1px solid var(--line); border-radius:18px; padding:36px;
+}
+.contact-card h3{font-size:1.2rem; margin-bottom:20px; color:var(--emerald-deep);}
+.contact-row{display:flex; gap:14px; padding:14px 0; border-top:1px solid var(--line);}
+.contact-row:first-of-type{border-top:none;}
+.contact-row .ico{width:20px; height:20px; flex:none; color:var(--emerald); margin-top:2px;}
+.contact-row .lbl{font-family:var(--font-mono); font-size:0.7rem; letter-spacing:0.08em; text-transform:uppercase; color:var(--ink-soft);}
+form.enquiry{display:flex; flex-direction:column; gap:16px;}
+form.enquiry label{font-size:0.8rem; font-weight:600; color:var(--ink-soft); margin-bottom:6px; display:block;}
+form.enquiry input, form.enquiry textarea{
+  width:100%; padding:12px 14px; border-radius:10px; border:1px solid var(--line);
+  font-family:var(--font-body); font-size:0.95rem; background:var(--sand-light); color:var(--ink);
+  resize:vertical;
+}
+form.enquiry input:focus, form.enquiry textarea:focus{outline:none; border-color:var(--emerald-bright);}
+form.enquiry button{align-self:flex-start; margin-top:6px;}
+@media (max-width:900px){.contact-grid{grid-template-columns:1fr;}}
+
+/* ---------- Footer ---------- */
+footer{
+  border-top:1px solid var(--line); padding:44px 0 32px;
+}
+.footer-grid{display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:18px;}
+.footer-links{display:flex; gap:22px; font-size:0.86rem; color:var(--ink-soft);}
+.footer-links a{text-decoration:none;}
+.footer-links a:hover{color:var(--emerald-deep);}
+.footer-note{font-size:0.8rem; color:var(--ink-soft); margin-top:18px;}
+
+/* ---------- Editable content affordances ---------- */
+body.edit-mode [data-editable="true"]{
+  outline:1px dashed rgba(185,133,46,0.55);
+  outline-offset:4px;
+  border-radius:6px;
+  cursor:text;
+  transition:background 0.2s ease;
+}
+body.edit-mode [data-editable="true"]:hover{background:rgba(185,133,46,0.08);}
+body.edit-mode [data-editable="true"]:focus{background:rgba(185,133,46,0.12); outline-style:solid;}
+
+.img-edit-wrap{position:relative;}
+body.edit-mode .img-edit-wrap{cursor:pointer;}
+.img-edit-overlay{
+  position:absolute; inset:0; display:none; align-items:center; justify-content:center;
+  background:rgba(11,61,51,0.55); color:#fff; font-size:0.82rem; font-weight:600;
+  gap:8px; border-radius:inherit;
+}
+body.edit-mode .img-edit-wrap:hover .img-edit-overlay{display:flex;}
+
+/* Edit mode control dock */
+#edit-dock{
+  position:fixed; right:22px; bottom:22px; z-index:100;
+  display:flex; flex-direction:column; align-items:flex-end; gap:10px;
+}
+#edit-dock .dock-panel{
+  background:var(--paper); border:1px solid var(--line); border-radius:14px;
+  padding:12px; display:none; flex-direction:column; gap:8px; min-width:190px;
+  box-shadow:0 20px 40px -18px rgba(11,61,51,0.35);
+}
+#edit-dock.active .dock-panel{display:flex;}
+#edit-dock .dock-btn{
+  border:none; background:var(--sand); color:var(--ink); padding:10px 12px;
+  border-radius:9px; font-size:0.86rem; font-weight:600; cursor:pointer; text-align:left;
+  display:flex; align-items:center; gap:8px;
+}
+#edit-dock .dock-btn:hover{background:var(--sand-light); box-shadow:inset 0 0 0 1px var(--line);}
+#edit-toggle{
+  background:var(--emerald-deep); color:var(--sand-light); border:none; border-radius:999px;
+  padding:14px 20px; font-weight:700; font-size:0.9rem; cursor:pointer;
+  display:flex; align-items:center; gap:10px;
+  box-shadow:0 14px 30px -10px rgba(11,61,51,0.55);
+}
+#edit-toggle:hover{background:var(--emerald);}
+#edit-toggle .dot{width:8px; height:8px; border-radius:50%; background:var(--gold-soft);}
+#edit-dock.active #edit-toggle{background:var(--gold); color:var(--emerald-deep);}
+
+#toast{
+  position:fixed; left:50%; bottom:26px; transform:translate(-50%,20px);
+  background:var(--ink); color:var(--sand-light); padding:10px 18px; border-radius:999px;
+  font-size:0.85rem; z-index:200; opacity:0; pointer-events:none;
+  transition:opacity 0.25s ease, transform 0.25s ease;
+}
+#toast.show{opacity:1; transform:translate(-50%,0);}
+
+/* Reveal-on-scroll */
+.reveal{opacity:0; transform:translateY(18px); transition:opacity 0.7s ease, transform 0.7s ease;}
+.reveal.in{opacity:1; transform:translateY(0);}
+
+@media (max-width:640px){
+  section{padding:64px 0;}
+  .confluence > div{padding:34px 26px;}
+  .testimonial{padding:36px 24px;}
+}
+</style>
+</head>
+<body id="artifacts-component-root-html" class="edit-mode">
+
+<div id="river-layer" aria-hidden="true">
+  <svg id="river-svg" preserveAspectRatio="none" viewBox="0 0 100 6733">
+    <path id="river-path-bg" d="M50,0 S65,420.8125 50,841.625 S35,1262.4375 50,1683.25 S65,2104.0625 50,2524.875 S35,2945.6875 50,3366.5 S65,3787.3125 50,4208.125 S35,4628.9375 50,5049.75 S65,5470.5625 50,5891.375 S35,6312.1875 50,6733"></path>
+    <path id="river-path-fg" d="M50,0 S65,420.8125 50,841.625 S35,1262.4375 50,1683.25 S65,2104.0625 50,2524.875 S35,2945.6875 50,3366.5 S65,3787.3125 50,4208.125 S35,4628.9375 50,5049.75 S65,5470.5625 50,5891.375 S35,6312.1875 50,6733" pathLength="1000" stroke-dasharray="1000" stroke-dashoffset="1000"></path>
+  </svg>
+</div>
+
+<header class="site-nav">
+  <div class="nav-inner">
+    <a href="#top" class="brand">
+      <svg viewBox="0 0 32 32" fill="none"><path d="M4 22c4-6 6-9 6-13a6 6 0 0112 0c0 4 2 7 6 13" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path><path d="M4 26c4-4 6-6 6-9" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.5"></path><path d="M22 26c4-4 6-6 6-9" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.5"></path></svg>
+      <span data-editable="true" data-edit-id="e0" contenteditable="true">Chaliyar Consulting</span>
+    </a>
+    <button class="menu-toggle" id="menuToggle" aria-label="Toggle navigation" aria-expanded="false">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M3 6h18M3 12h18M3 18h18" stroke="var(--ink)" stroke-width="2" stroke-linecap="round"></path></svg>
+    </button>
+    <nav class="links" id="navLinks">
+      <a href="#story">Our Story</a>
+      <a href="#services">Services</a>
+      <a href="#approach">Approach</a>
+      <a href="#sectors">Sectors</a>
+      <a href="#impact">Impact</a>
+      <a href="#contact" class="nav-cta">Start a Conversation</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- HERO -->
+  <section class="hero">
+    <div class="wrap hero-grid">
+      <div>
+        <div class="eyebrow">Kozhikode · Strategy &amp; Analytics</div>
+        <h1 data-editable="true" data-edit-id="e1" contenteditable="true">Read Malabar's currents. <em>Chart the growth.</em></h1>
+        <p class="lede" data-editable="true" data-edit-id="e2" contenteditable="true">Chaliyar Consulting helps evolving and emerging businesses across Malabar turn scattered signals — market data, customer behaviour, operations — into a clear, confident direction.</p>
+        <div class="hero-actions">
+          <a href="#contact" class="btn btn-primary">
+            Book a strategy call
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          </a>
+          <a href="#services" class="btn btn-ghost">What we do</a>
+        </div>
+        <div class="hero-stats">
+          <div>
+            <div class="stat-num" data-editable="true" data-edit-id="e3" contenteditable="true">40+</div>
+            <div class="stat-label" data-editable="true" data-edit-id="e4" contenteditable="true">Malabar businesses guided</div>
+          </div>
+          <div>
+            <div class="stat-num" data-editable="true" data-edit-id="e5" contenteditable="true">6</div>
+            <div class="stat-label" data-editable="true" data-edit-id="e6" contenteditable="true">Sectors of focus</div>
+          </div>
+          <div>
+            <div class="stat-num" data-editable="true" data-edit-id="e7" contenteditable="true">12 yrs</div>
+            <div class="stat-label" data-editable="true" data-edit-id="e8" contenteditable="true">Combined regional experience</div>
+          </div>
+        </div>
+      </div>
+      <div class="hero-art img-edit-wrap" data-img-id="hero-art">
+        <svg viewBox="0 0 480 500" preserveAspectRatio="xMidYMid slice">
+          <defs>
+            <linearGradient id="gA" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#2f9e6e" stop-opacity="0.55"></stop>
+              <stop offset="1" stop-color="#0b3d33" stop-opacity="0"></stop>
+            </linearGradient>
+          </defs>
+          <path d="M-20 300 C 80 220, 140 340, 240 270 S 400 200, 500 260" stroke="#e4c98a" stroke-width="3" fill="none" opacity="0.85"></path>
+          <path d="M-20 360 C 90 300, 160 400, 260 340 S 420 280, 500 330" stroke="#efe6d1" stroke-width="2" fill="none" opacity="0.4"></path>
+          <path d="M-20 240 C 70 180, 150 260, 230 200 S 390 140, 500 190" stroke="#efe6d1" stroke-width="1.5" fill="none" opacity="0.3"></path>
+          <circle cx="240" cy="270" r="5" fill="#e4c98a"></circle>
+          <circle cx="140" cy="340" r="4" fill="#faf6ec" opacity="0.7"></circle>
+          <circle cx="400" cy="200" r="4" fill="#faf6ec" opacity="0.7"></circle>
+          <rect x="0" y="0" width="480" height="500" fill="url(#gA)"></rect>
+        </svg>
+        <div class="tag">
+          <svg width="22" height="22" viewBox="0 0 22 22" fill="none"><circle cx="11" cy="11" r="9" stroke="var(--emerald)" stroke-width="1.6"></circle><path d="M7 11l3 3 5-6" stroke="var(--emerald)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          <div><strong data-editable="true" data-edit-id="e9" contenteditable="true">Named for the river</strong><span data-editable="true" data-edit-id="e10" contenteditable="true">Malabar's historic trade current — our working metaphor for how insight should flow.</span></div>
+        </div>
+        <div class="img-edit-overlay">Click to change image</div>
+      </div>
+    </div>
+  </section>
+
+  <div class="strip" aria-hidden="true">
+    <div class="strip-track">
+      <span data-editable="true" data-edit-id="e11" contenteditable="true">Growth Strategy</span><span>·</span>
+      <span data-editable="true" data-edit-id="e12" contenteditable="true">Market Entry</span><span>·</span>
+      <span data-editable="true" data-edit-id="e13" contenteditable="true">Financial Modelling</span><span>·</span>
+      <span data-editable="true" data-edit-id="e14" contenteditable="true">Consumer Research</span><span>·</span>
+      <span data-editable="true" data-edit-id="e15" contenteditable="true">Performance Analytics</span><span>·</span>
+      <span data-editable="true" data-edit-id="e16" contenteditable="true">Operating Design</span><span>·</span>
+      <span data-editable="true" data-edit-id="e17" contenteditable="true">Growth Strategy</span><span>·</span>
+      <span data-editable="true" data-edit-id="e18" contenteditable="true">Market Entry</span><span>·</span>
+      <span data-editable="true" data-edit-id="e19" contenteditable="true">Financial Modelling</span><span>·</span>
+      <span data-editable="true" data-edit-id="e20" contenteditable="true">Consumer Research</span><span>·</span>
+      <span data-editable="true" data-edit-id="e21" contenteditable="true">Performance Analytics</span><span>·</span>
+      <span data-editable="true" data-edit-id="e22" contenteditable="true">Operating Design</span><span>·</span>
+    </div>
+  </div>
+
+  <!-- STORY -->
+  <section class="story" id="story">
+    <div class="wrap story-grid">
+      <div class="story-art reveal in">
+        <svg viewBox="0 0 400 460" fill="none">
+          <path d="M200 10 C160 90 220 140 190 210 S140 320 200 400 C230 430 190 445 200 455" stroke="var(--emerald)" stroke-width="3" stroke-linecap="round"></path>
+          <path d="M200 10 C160 90 220 140 190 210 S140 320 200 400 C230 430 190 445 200 455" stroke="var(--gold)" stroke-width="1" stroke-dasharray="2 6" opacity="0.6"></path>
+          <circle cx="190" cy="210" r="6" fill="var(--gold)"></circle>
+          <circle cx="200" cy="400" r="6" fill="var(--emerald)"></circle>
+          <text x="215" y="215" font-family="IBM Plex Mono" font-size="11" fill="var(--ink-soft)">Nilambur</text>
+          <text x="215" y="405" font-family="IBM Plex Mono" font-size="11" fill="var(--ink-soft)">Beypore</text>
+        </svg>
+      </div>
+      <div class="story-copy reveal in">
+        <div class="eyebrow">Our Story</div>
+        <h2 data-editable="true" style="margin-top:14px; font-size:clamp(1.8rem,3vw,2.3rem); color:var(--emerald-deep);" data-edit-id="e23" contenteditable="true">Why we're named after a river.</h2>
+        <p class="pull" data-editable="true" data-edit-id="e24" contenteditable="true">Every current the Chaliyar carries — timber from Nilambur, trade through Beypore — starts as a small, unremarkable stream.</p>
+        <p data-editable="true" data-edit-id="e25" contenteditable="true">We named this firm after the river that shaped Malabar's economy for generations. It's a working idea, not decoration: strategy without data is guesswork, and data without strategy is noise. Our job is to be the point where the two currents meet.</p>
+        <p data-editable="true" data-edit-id="e26" contenteditable="true">We work close to home — Kozhikode, Malappuram, Kannur and Wayanad — with founders and family businesses who are ready to grow past instinct and into evidence.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SERVICES -->
+  <section id="services">
+    <div class="wrap">
+      <div class="section-head reveal in">
+        <div class="eyebrow">What We Do</div>
+        <h2 data-editable="true" data-edit-id="e27" contenteditable="true">Two currents. One direction.</h2>
+        <p data-editable="true" data-edit-id="e28" contenteditable="true">Full-service consulting built around two disciplines that are rarely offered together with equal depth — and rarely useful apart.</p>
+      </div>
+
+      <div class="confluence reveal in">
+        <div class="strategy-col">
+          <span class="col-label" data-editable="true" data-edit-id="e29" contenteditable="true">Stream 01</span>
+          <h3 data-editable="true" data-edit-id="e30" contenteditable="true">Strategy</h3>
+          <ul class="service-list">
+            <li>
+              <span class="ico"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M3 17l4-8 4 4 6-9" stroke="#efe6d1" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg></span>
+              <div><h4 data-editable="true" data-edit-id="e31" contenteditable="true">Growth &amp; Market Entry</h4><p data-editable="true" data-edit-id="e32" contenteditable="true">Where to expand, who to serve first, and how to enter without overextending.</p></div>
+            </li>
+            <li>
+              <span class="ico"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><rect x="3" y="3" width="6" height="6" rx="1" stroke="#efe6d1" stroke-width="1.6"></rect><rect x="11" y="11" width="6" height="6" rx="1" stroke="#efe6d1" stroke-width="1.6"></rect><path d="M9 6h5a2 2 0 012 2v3" stroke="#efe6d1" stroke-width="1.6"></path></svg></span>
+              <div><h4 data-editable="true" data-edit-id="e33" contenteditable="true">Business Model &amp; Operating Design</h4><p data-editable="true" data-edit-id="e34" contenteditable="true">Restructuring how the business runs so it can scale without breaking.</p></div>
+            </li>
+            <li>
+              <span class="ico"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M10 2l2.4 5 5.6.6-4.2 3.8 1.2 5.6L10 14l-5 3 1.2-5.6L2 7.6 7.6 7 10 2z" stroke="#efe6d1" stroke-width="1.4" stroke-linejoin="round"></path></svg></span>
+              <div><h4 data-editable="true" data-edit-id="e35" contenteditable="true">Brand &amp; Category Positioning</h4><p data-editable="true" data-edit-id="e36" contenteditable="true">Defining what the business stands for before its competitors define it for you.</p></div>
+            </li>
+          </ul>
+        </div>
+        <div class="analytics-col">
+          <span class="col-label" data-editable="true" data-edit-id="e37" contenteditable="true">Stream 02</span>
+          <h3 data-editable="true" style="color:var(--emerald-deep);" data-edit-id="e38" contenteditable="true">Analytics</h3>
+          <ul class="service-list">
+            <li>
+              <span class="ico"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M3 17V9M9 17V4M15 17v-6" stroke="var(--emerald)" stroke-width="1.8" stroke-linecap="round"></path></svg></span>
+              <div><h4 data-editable="true" data-edit-id="e39" contenteditable="true">Data &amp; Performance Analytics</h4><p data-editable="true" data-edit-id="e40" contenteditable="true">Dashboards and reviews that show what's working before the quarter ends.</p></div>
+            </li>
+            <li>
+              <span class="ico"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M3 3v14h14" stroke="var(--emerald)" stroke-width="1.8" stroke-linecap="round"></path><path d="M6 13l3-4 3 2 4-6" stroke="var(--gold)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path></svg></span>
+              <div><h4 data-editable="true" data-edit-id="e41" contenteditable="true">Financial Modelling &amp; Forecasting</h4><p data-editable="true" data-edit-id="e42" contenteditable="true">Cash flow, unit economics and scenario models that hold up under scrutiny.</p></div>
+            </li>
+            <li>
+              <span class="ico"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="6" stroke="var(--emerald)" stroke-width="1.8"></circle><path d="M13.5 13.5L18 18" stroke="var(--emerald)" stroke-width="1.8" stroke-linecap="round"></path></svg></span>
+              <div><h4 data-editable="true" data-edit-id="e43" contenteditable="true">Market &amp; Consumer Research</h4><p data-editable="true" data-edit-id="e44" contenteditable="true">Primary research into who's actually buying, and why, across Malabar's markets.</p></div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- APPROACH -->
+  <section id="approach">
+    <div class="wrap">
+      <div class="section-head reveal in">
+        <div class="eyebrow">How We Work</div>
+        <h2 data-editable="true" data-edit-id="e45" contenteditable="true">Five stages, one river.</h2>
+        <p data-editable="true" data-edit-id="e46" contenteditable="true">A sequence, not a menu — each stage feeds the next, the way tributaries feed the Chaliyar before it reaches the sea at Beypore.</p>
+      </div>
+      <div class="approach-list reveal in">
+        <div class="approach-item">
+          <div class="approach-num">01</div>
+          <div class="approach-body">
+            <h3 data-editable="true" data-edit-id="e47" contenteditable="true">Sound the depth</h3>
+            <p data-editable="true" data-edit-id="e48" contenteditable="true">We start with a diagnostic — operations, finances, market position — to understand where the business actually stands, not where it's assumed to stand.</p>
+          </div>
+        </div>
+        <div class="approach-item">
+          <div class="approach-num">02</div>
+          <div class="approach-body">
+            <h3 data-editable="true" data-edit-id="e49" contenteditable="true">Chart the currents</h3>
+            <p data-editable="true" data-edit-id="e50" contenteditable="true">Data collection and market mapping: customers, competitors, and the regional trends shaping demand across Malabar.</p>
+          </div>
+        </div>
+        <div class="approach-item">
+          <div class="approach-num">03</div>
+          <div class="approach-body">
+            <h3 data-editable="true" data-edit-id="e51" contenteditable="true">Set the course</h3>
+            <p data-editable="true" data-edit-id="e52" contenteditable="true">A strategy document built on the evidence — prioritised, sequenced, and sized to what the business can actually execute.</p>
+          </div>
+        </div>
+        <div class="approach-item">
+          <div class="approach-num">04</div>
+          <div class="approach-body">
+            <h3 data-editable="true" data-edit-id="e53" contenteditable="true">Navigate &amp; measure</h3>
+            <p data-editable="true" data-edit-id="e54" contenteditable="true">We help implement, with dashboards and review cadences that catch drift early instead of at year-end.</p>
+          </div>
+        </div>
+        <div class="approach-item">
+          <div class="approach-num">05</div>
+          <div class="approach-body">
+            <h3 data-editable="true" data-edit-id="e55" contenteditable="true">Widen the delta</h3>
+            <p data-editable="true" data-edit-id="e56" contenteditable="true">Once the model works, we help it scale — new markets, new channels, or new capital — without losing what made it work.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTORS -->
+  <section id="sectors" style="background:var(--sand);">
+    <div class="wrap">
+      <div class="section-head reveal in">
+        <div class="eyebrow">Where We Focus</div>
+        <h2 data-editable="true" data-edit-id="e57" contenteditable="true">Malabar's businesses, by current.</h2>
+        <p data-editable="true" data-edit-id="e58" contenteditable="true">We concentrate where the region's economy actually moves — sectors with deep local roots and real room to modernise.</p>
+      </div>
+      <div class="sector-grid reveal in">
+        <div class="sector-card">
+          <svg class="ico" viewBox="0 0 24 24" fill="none"><path d="M12 3c3 3 5 6 5 9a5 5 0 01-10 0c0-3 2-6 5-9z" stroke="currentColor" stroke-width="1.6"></path></svg>
+          <h4 data-editable="true" data-edit-id="e59" contenteditable="true">Spices &amp; Agri-exports</h4>
+          <p data-editable="true" data-edit-id="e60" contenteditable="true">Pricing, export readiness and supply chain strategy for the region's oldest trade.</p>
+        </div>
+        <div class="sector-card">
+          <svg class="ico" viewBox="0 0 24 24" fill="none"><path d="M4 6h16M4 12h16M4 18h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
+          <h4 data-editable="true" data-edit-id="e61" contenteditable="true">Handloom &amp; Textiles</h4>
+          <p data-editable="true" data-edit-id="e62" contenteditable="true">Brand-building and channel strategy for weaving clusters entering retail.</p>
+        </div>
+        <div class="sector-card">
+          <svg class="ico" viewBox="0 0 24 24" fill="none"><path d="M12 2v20M6 8l6-6 6 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          <h4 data-editable="true" data-edit-id="e63" contenteditable="true">Timber &amp; Wood Processing</h4>
+          <p data-editable="true" data-edit-id="e64" contenteditable="true">Operational efficiency and diversification for Nilambur's timber heritage.</p>
+        </div>
+        <div class="sector-card">
+          <svg class="ico" viewBox="0 0 24 24" fill="none"><path d="M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          <h4 data-editable="true" data-edit-id="e65" contenteditable="true">Tourism &amp; Hospitality</h4>
+          <p data-editable="true" data-edit-id="e66" contenteditable="true">Demand forecasting and positioning for backwater, hill and coastal stays.</p>
+        </div>
+        <div class="sector-card">
+          <svg class="ico" viewBox="0 0 24 24" fill="none"><path d="M4 18c4-10 12-10 16 0" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path><circle cx="12" cy="9" r="2" stroke="currentColor" stroke-width="1.6"></circle></svg>
+          <h4 data-editable="true" data-edit-id="e67" contenteditable="true">Fisheries &amp; Marine Exports</h4>
+          <p data-editable="true" data-edit-id="e68" contenteditable="true">Cold-chain economics and market access strategy out of Beypore and Koyilandy.</p>
+        </div>
+        <div class="sector-card">
+          <svg class="ico" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" rx="3" stroke="currentColor" stroke-width="1.6"></rect><path d="M8 12h8M8 16h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
+          <h4 data-editable="true" data-edit-id="e69" contenteditable="true">D2C, Retail &amp; New-age Startups</h4>
+          <p data-editable="true" data-edit-id="e70" contenteditable="true">Unit economics and growth strategy for Kozhikode's expanding startup scene.</p>
+        </div>
+        <div class="sector-card">
+          <svg class="ico" viewBox="0 0 24 24" fill="none"><path d="M12 21s-7-4.5-7-10a5 5 0 0110-1 5 5 0 0110 1c0 5.5-7 10-7 10" stroke="currentColor" stroke-width="1.6"></path></svg>
+          <h4 data-editable="true" data-edit-id="e71" contenteditable="true">Healthcare Services</h4>
+          <p data-editable="true" data-edit-id="e72" contenteditable="true">Capacity planning and patient-flow analytics for growing clinics and hospitals.</p>
+        </div>
+        <div class="sector-card">
+          <svg class="ico" viewBox="0 0 24 24" fill="none"><path d="M4 19V9l8-5 8 5v10" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"></path><path d="M9 19v-6h6v6" stroke="currentColor" stroke-width="1.6"></path></svg>
+          <h4 data-editable="true" data-edit-id="e73" contenteditable="true">Education &amp; Skilling</h4>
+          <p data-editable="true" data-edit-id="e74" contenteditable="true">Enrollment strategy and outcome tracking for institutes and training providers.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- IMPACT / ANALYTICS -->
+  <section class="impact" id="impact">
+    <div class="wrap">
+      <div class="section-head reveal in">
+        <div class="eyebrow">Impact, In Numbers</div>
+        <h2 data-editable="true" style="color:var(--sand-light);" data-edit-id="e75" contenteditable="true">The kind of data we build for clients.</h2>
+        <p data-editable="true" data-edit-id="e76" contenteditable="true">Sample figures below — swap in your own once real client outcomes come in. Every number on this page is editable.</p>
+      </div>
+      <div class="impact-grid reveal in">
+        <div class="chart-card">
+          <div class="chart-title" data-editable="true" data-edit-id="e77" contenteditable="true">Avg. revenue growth in year one of engagement</div>
+          <div class="bars">
+            <div class="bar-col"><div class="bar" data-height="38" style="height: 38%;"></div><span class="bar-label" data-editable="true" data-edit-id="e78" contenteditable="true">Agri</span></div>
+            <div class="bar-col"><div class="bar" data-height="62" style="height: 62%;"></div><span class="bar-label" data-editable="true" data-edit-id="e79" contenteditable="true">Retail</span></div>
+            <div class="bar-col"><div class="bar" data-height="45" style="height: 45%;"></div><span class="bar-label" data-editable="true" data-edit-id="e80" contenteditable="true">Textiles</span></div>
+            <div class="bar-col"><div class="bar" data-height="78" style="height: 78%;"></div><span class="bar-label" data-editable="true" data-edit-id="e81" contenteditable="true">Startups</span></div>
+            <div class="bar-col"><div class="bar" data-height="53" style="height: 53%;"></div><span class="bar-label" data-editable="true" data-edit-id="e82" contenteditable="true">Tourism</span></div>
+            <div class="bar-col"><div class="bar" data-height="30" style="height: 30%;"></div><span class="bar-label" data-editable="true" data-edit-id="e83" contenteditable="true">Fisheries</span></div>
+          </div>
+        </div>
+        <div class="impact-stats">
+          <div class="impact-stat"><div class="stat-num" data-editable="true" data-edit-id="e84" contenteditable="true">27%</div><div class="stat-label" data-editable="true" data-edit-id="e85" contenteditable="true">Average YoY revenue lift</div></div>
+          <div class="impact-stat"><div class="stat-num" data-editable="true" data-edit-id="e86" contenteditable="true">4.2×</div><div class="stat-label" data-editable="true" data-edit-id="e87" contenteditable="true">Return on strategy spend</div></div>
+          <div class="impact-stat"><div class="stat-num" data-editable="true" data-edit-id="e88" contenteditable="true">90 days</div><div class="stat-label" data-editable="true" data-edit-id="e89" contenteditable="true">Typical time to first dashboard</div></div>
+          <div class="impact-stat"><div class="stat-num" data-editable="true" data-edit-id="e90" contenteditable="true">8</div><div class="stat-label" data-editable="true" data-edit-id="e91" contenteditable="true">Districts served across Malabar</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TESTIMONIAL -->
+  <section class="tight">
+    <div class="wrap">
+      <div class="testimonial reveal in">
+        <div class="quote-mark">"</div>
+        <div>
+          <p class="quote" data-editable="true" data-edit-id="e92" contenteditable="true">They didn't just hand us a strategy deck — they built the dashboard we still check every Monday morning.</p>
+          <div class="who" data-editable="true" data-edit-id="e93" contenteditable="true">— Add client name, business, district</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CONTACT -->
+  <section id="contact">
+    <div class="wrap">
+      <div class="section-head reveal in">
+        <div class="eyebrow">Get In Touch</div>
+        <h2 data-editable="true" data-edit-id="e94" contenteditable="true">Start where the currents meet.</h2>
+        <p data-editable="true" data-edit-id="e95" contenteditable="true">Tell us about the business — we'll come back with how strategy and analytics could work for it.</p>
+      </div>
+      <div class="contact-grid reveal in">
+        <div class="contact-card">
+          <h3 data-editable="true" data-edit-id="e96" contenteditable="true">Chaliyar Consulting</h3>
+          <div class="contact-row">
+            <span class="ico"><svg viewBox="0 0 20 20" fill="none"><path d="M10 18s6-5.5 6-10a6 6 0 10-12 0c0 4.5 6 10 6 10z" stroke="currentColor" stroke-width="1.5"></path><circle cx="10" cy="8" r="2" stroke="currentColor" stroke-width="1.5"></circle></svg></span>
+            <div><div class="lbl">Office</div><div data-editable="true" data-edit-id="e97" contenteditable="true">Add your office address, Kozhikode, Kerala</div></div>
+          </div>
+          <div class="contact-row">
+            <span class="ico"><svg viewBox="0 0 20 20" fill="none"><path d="M3 5h14v10H3z" stroke="currentColor" stroke-width="1.5"></path><path d="M3 6l7 5 7-5" stroke="currentColor" stroke-width="1.5"></path></svg></span>
+            <div><div class="lbl">Email</div><div data-editable="true" data-edit-id="e98" contenteditable="true">hello@yourdomain.com</div></div>
+          </div>
+          <div class="contact-row">
+            <span class="ico"><svg viewBox="0 0 20 20" fill="none"><path d="M4 3l3 1 1 3-2 2c1 3 3 5 6 6l2-2 3 1 1 3c-1 1-2 2-4 2C8 19 1 12 1 6c0-2 1-3 2-3z" stroke="currentColor" stroke-width="1.4"></path></svg></span>
+            <div><div class="lbl">Phone</div><div data-editable="true" data-edit-id="e99" contenteditable="true">+91 00000 00000</div></div>
+          </div>
+          <div class="contact-row">
+            <span class="ico"><svg viewBox="0 0 20 20" fill="none"><rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5"></rect><path d="M3 8h14" stroke="currentColor" stroke-width="1.5"></path></svg></span>
+            <div><div class="lbl">Hours</div><div data-editable="true" data-edit-id="e100" contenteditable="true">Mon–Sat, 10am – 6pm IST</div></div>
+          </div>
+        </div>
+        <div class="contact-card">
+          <h3 data-editable="true" data-edit-id="e101" contenteditable="true">Send an enquiry</h3>
+          <form class="enquiry" onsubmit="return false;">
+            <div><label for="fname">Name</label><input id="fname" type="text" placeholder="Your name"></div>
+            <div><label for="fbiz">Business</label><input id="fbiz" type="text" placeholder="Business name"></div>
+            <div><label for="fmsg">What are you looking to solve?</label><textarea id="fmsg" rows="4" placeholder="A short note is fine"></textarea></div>
+            <button type="submit" class="btn btn-primary" id="sendEnquiry">Send enquiry</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="brand" style="font-size:1rem;">
+        <svg width="22" height="22" viewBox="0 0 32 32" fill="none"><path d="M4 22c4-6 6-9 6-13a6 6 0 0112 0c0 4 2 7 6 13" stroke="var(--emerald)" stroke-width="2" stroke-linecap="round"></path></svg>
+        <span data-editable="true" data-edit-id="e102" contenteditable="true">Chaliyar Consulting</span>
+      </div>
+      <div class="footer-links">
+        <a href="#story">Our Story</a>
+        <a href="#services">Services</a>
+        <a href="#approach">Approach</a>
+        <a href="#contact">Contact</a>
+      </div>
+    </div>
+    <p class="footer-note" data-editable="true" data-edit-id="e103" contenteditable="true">© 2026 Chaliyar Consulting, Kozhikode. Strategy &amp; analytics for Malabar's evolving businesses.</p>
+  </div>
+</footer>
+
+<div id="toast" role="status" aria-live="polite">Changes saved</div>
+
+<input type="file" id="imgFileInput" accept="image/*" style="display:none;">
+
+<div id="edit-dock" class="active">
+  <div class="dock-panel">
+    <button class="dock-btn" id="downloadBtn">⬇ Download this page</button>
+    <button class="dock-btn" id="resetBtn">↺ Reset to original</button>
+  </div>
+  <button id="edit-toggle"><span class="dot"></span> Editing — click to stop</button>
+</div>
+
+<script>
+(function(){
+  "use strict";
+
+  /* ============================================================
+     1. RIVER SCROLL ANIMATION
+     ============================================================ */
+  var riverFg = document.getElementById('river-path-fg');
+  var riverSvg = document.getElementById('river-svg');
+  var nodesGroup = null;
+
+  function sizeRiver(){
+    var h = document.body.scrollHeight;
+    riverSvg.setAttribute('viewBox', '0 0 100 ' + h);
+    riverFg.setAttribute('d', buildPath(h));
+    document.getElementById('river-path-bg').setAttribute('d', buildPath(h));
+  }
+  function buildPath(h){
+    // Generate a gentle winding path scaled to full document height
+    var steps = 8, seg = h / steps, d = 'M50,0';
+    for(var i=1;i<=steps;i++){
+      var y = seg*i;
+      var x = (i % 2 === 0) ? 35 : 65;
+      d += ' S' + x + ',' + (y - seg/2) + ' 50,' + y;
+    }
+    return d;
+  }
+
+  function updateRiverScroll(){
+    var scrollTop = window.scrollY || document.documentElement.scrollTop;
+    var docHeight = document.body.scrollHeight - window.innerHeight;
+    var pct = docHeight > 0 ? Math.min(scrollTop / docHeight, 1) : 0;
+    var offset = 1000 - (pct * 1000);
+    riverFg.setAttribute('stroke-dashoffset', offset);
+  }
+
+  window.addEventListener('resize', debounce(sizeRiver, 200));
+  window.addEventListener('scroll', throttle(updateRiverScroll, 16));
+
+  function debounce(fn, wait){
+    var t; return function(){ clearTimeout(t); var args = arguments; t = setTimeout(function(){ fn.apply(null,args); }, wait); };
+  }
+  function throttle(fn, wait){
+    var last = 0; return function(){ var now = Date.now(); if(now - last >= wait){ last = now; fn.apply(null, arguments); } };
+  }
+
+  /* ============================================================
+     2. NAV: mobile menu
+     ============================================================ */
+  var menuToggle = document.getElementById('menuToggle');
+  var navLinks = document.getElementById('navLinks');
+  menuToggle.addEventListener('click', function(){
+    var isOpen = navLinks.classList.toggle('open');
+    menuToggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+  });
+  navLinks.querySelectorAll('a').forEach(function(a){
+    a.addEventListener('click', function(){
+      navLinks.classList.remove('open');
+      menuToggle.setAttribute('aria-expanded','false');
+    });
+  });
+
+  /* ============================================================
+     3. SCROLL REVEAL
+     ============================================================ */
+  var revealEls = document.querySelectorAll('.reveal');
+  if('IntersectionObserver' in window){
+    var io = new IntersectionObserver(function(entries){
+      entries.forEach(function(e){
+        if(e.isIntersecting){ e.target.classList.add('in'); io.unobserve(e.target); }
+      });
+    }, {threshold:0.14});
+    revealEls.forEach(function(el){ io.observe(el); });
+  } else {
+    revealEls.forEach(function(el){ el.classList.add('in'); });
+  }
+
+  /* ============================================================
+     4. IMPACT BAR CHART ANIMATION (animate once visible)
+     ============================================================ */
+  var chartCard = document.querySelector('.chart-card');
+  if(chartCard){
+    var bars = chartCard.querySelectorAll('.bar');
+    var animated = false;
+    var chartObserver = new IntersectionObserver(function(entries){
+      entries.forEach(function(e){
+        if(e.isIntersecting && !animated){
+          animated = true;
+          bars.forEach(function(b){
+            var h = b.getAttribute('data-height') || 40;
+            requestAnimationFrame(function(){ b.style.height = h + '%'; });
+          });
+          chartObserver.disconnect();
+        }
+      });
+    }, {threshold:0.3});
+    chartObserver.observe(chartCard);
+  }
+
+  /* ============================================================
+     5. EDITABLE CONTENT ENGINE
+     Storage schema (localStorage key "chaliyar_site_data"):
+     { text: { "<index>": "innerHTML" }, images: { "<imgId>": "dataURL" } }
+     Editable text nodes are matched by a stable content-path index
+     assigned at load time (data-edit-id), so order is deterministic.
+     ============================================================ */
+  var STORAGE_KEY = 'chaliyar_site_data';
+  var body = document.body;
+  var editToggle = document.getElementById('edit-toggle');
+  var editDock = document.getElementById('edit-dock');
+  var toast = document.getElementById('toast');
+  var imgFileInput = document.getElementById('imgFileInput');
+  var activeImgWrap = null;
+
+  // Assign stable ids to every editable text element, in DOM order.
+  var editableEls = Array.prototype.slice.call(document.querySelectorAll('[data-editable="true"]'));
+  editableEls.forEach(function(el, i){ el.setAttribute('data-edit-id', 'e' + i); });
+
+  var imgWraps = Array.prototype.slice.call(document.querySelectorAll('.img-edit-wrap'));
+
+  function loadData(){
+    try{
+      var raw = localStorage.getItem(STORAGE_KEY);
+      return raw ? JSON.parse(raw) : { text:{}, images:{} };
+    }catch(err){
+      console.warn('Chaliyar site: could not read saved edits', err);
+      return { text:{}, images:{} };
+    }
+  }
+  function saveData(data){
+    try{
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+      return true;
+    }catch(err){
+      console.warn('Chaliyar site: could not save edits (storage may be full or unavailable)', err);
+      return false;
+    }
+  }
+
+  function applySavedData(){
+    var data = loadData();
+    editableEls.forEach(function(el){
+      var id = el.getAttribute('data-edit-id');
+      if(data.text && Object.prototype.hasOwnProperty.call(data.text, id)){
+        el.innerHTML = data.text[id];
+      }
+    });
+    imgWraps.forEach(function(wrap){
+      var id = wrap.getAttribute('data-img-id');
+      if(data.images && data.images[id]){
+        wrap.style.backgroundImage = 'url(' + data.images[id] + ')';
+        wrap.style.backgroundSize = 'cover';
+        wrap.style.backgroundPosition = 'center';
+      }
+    });
+  }
+  applySavedData();
+
+  function showToast(msg){
+    toast.textContent = msg || 'Changes saved';
+    toast.classList.add('show');
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(function(){ toast.classList.remove('show'); }, 1800);
+  }
+
+  function persistTextEdit(el){
+    var data = loadData();
+    if(!data.text) data.text = {};
+    data.text[el.getAttribute('data-edit-id')] = el.innerHTML;
+    if(saveData(data)) showToast('Changes saved');
+  }
+
+  var editModeOn = false;
+  function setEditMode(on){
+    editModeOn = on;
+    body.classList.toggle('edit-mode', on);
+    editDock.classList.toggle('active', on);
+    editToggle.innerHTML = on
+      ? '<span class="dot"></span> Editing — click to stop'
+      : '<span class="dot"></span> Edit this page';
+    editableEls.forEach(function(el){ el.setAttribute('contenteditable', on ? 'true' : 'false'); });
+  }
+  setEditMode(false);
+
+  editToggle.addEventListener('click', function(){ setEditMode(!editModeOn); });
+
+  // Save on blur for every editable element (event delegation would
+  // still need per-element blur since blur doesn't bubble; this is
+  // fine at this element count and avoids a MutationObserver's cost).
+  editableEls.forEach(function(el){
+    el.addEventListener('blur', function(){ if(editModeOn) persistTextEdit(el); });
+    el.addEventListener('keydown', function(ev){
+      if(ev.key === 'Enter' && el.tagName !== 'DIV' && el.tagName !== 'P'){
+        ev.preventDefault(); el.blur();
+      }
+    });
+  });
+
+  // Image swapping
+  imgWraps.forEach(function(wrap){
+    wrap.addEventListener('click', function(){
+      if(!editModeOn) return;
+      activeImgWrap = wrap;
+      imgFileInput.value = '';
+      imgFileInput.click();
+    });
+  });
+  imgFileInput.addEventListener('change', function(){
+    var file = imgFileInput.files && imgFileInput.files[0];
+    if(!file || !activeImgWrap) return;
+    if(file.size > 4.5 * 1024 * 1024){
+      showToast('Image too large — please use one under ~4MB');
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function(e){
+      var url = e.target.result;
+      activeImgWrap.style.backgroundImage = 'url(' + url + ')';
+      activeImgWrap.style.backgroundSize = 'cover';
+      activeImgWrap.style.backgroundPosition = 'center';
+      var data = loadData();
+      if(!data.images) data.images = {};
+      data.images[activeImgWrap.getAttribute('data-img-id')] = url;
+      if(saveData(data)) showToast('Image updated');
+    };
+    reader.onerror = function(){ showToast('Could not read that image file'); };
+    reader.readAsDataURL(file);
+  });
+
+  document.getElementById('resetBtn').addEventListener('click', function(){
+    if(confirm('Reset all edits back to the original content? This cannot be undone.')){
+      try{ localStorage.removeItem(STORAGE_KEY); }catch(err){}
+      location.reload();
+    }
+  });
+
+  document.getElementById('downloadBtn').addEventListener('click', function(){
+    var htmlContent = '<!DOCTYPE html>\\n' + document.documentElement.outerHTML;
+    var blob = new Blob([htmlContent], {type:'text/html'});
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'chaliyar-consulting.html';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 1000);
+    showToast('Page downloaded');
+  });
+
+  document.getElementById('sendEnquiry').addEventListener('click', function(){
+    var name = document.getElementById('fname').value.trim();
+    var msg = document.getElementById('fmsg').value.trim();
+    if(!name || !msg){
+      showToast('Please add your name and a short message');
+      return;
+    }
+    showToast('Thanks — connect a form service to receive this (see notes)');
+  });
+
+  /* Initial sizing pass after fonts/layout settle */
+  window.addEventListener('load', function(){
+    sizeRiver();
+    updateRiverScroll();
+  });
+  sizeRiver();
+})();
+</script>
+
+
+
+</body></html>
